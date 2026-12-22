@@ -74,3 +74,15 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+
+# Unreal output from the plugin and isolated test project
+/Binaries/
+/Build/
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+*.pdb
+*.exp
+*.log
+*.zip

@@ -1,0 +1,21 @@
+{
+  "FileVersion": 3,
+  "Version": 3,
+  "VersionName": "0.3.0",
+  "FriendlyName": "Magewell Direct",
+  "Description": "Magewell Media Source for Media Plate, native SDI capture, and local colour bars.",
+  "Category": "Media",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "IsBetaVersion": true,
+  "Installed": false,
+  "SupportedTargetPlatforms": [ "Win64" ],
+  "Plugins": [
+    { "Name": "MediaPlayerEditor", "Enabled": true, "TargetAllowList": ["Editor"] },
+    { "Name": "MediaPlate", "Enabled": true }
+  ],
+  "Modules": [
+    { "Name": "MagewellDirect", "Type": "Runtime", "LoadingPhase": "Default", "PlatformAllowList": [ "Win64" ] },
+    { "Name": "MagewellDirectEditor", "Type": "Editor", "LoadingPhase": "PostEngineInit", "PlatformAllowList": [ "Win64" ] }
+  ]
+}
