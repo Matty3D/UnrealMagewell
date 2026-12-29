@@ -1,6 +1,7 @@
 // Portable tests: g++ -std=c++17 -O2 Tests/ConvertTests.cpp -o ConvertTests
 #include "../Plugin/MagewellDirect/Source/MagewellDirect/Private/MagewellConvert.h"
 #include "../Plugin/MagewellDirect/Source/MagewellDirect/Private/MagewellBars.h"
+#include "../Plugin/MagewellDirect/Source/MagewellDirect/Private/MagewellSignal.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,7 +32,49 @@ static void testModes() {
         assert(frame[m.bytes()-2]==0 && frame[m.bytes()-m.pitch()]==255 && frame.back()==0);
     }
 }
+static void testStatus() {
+    using namespace MagewellVideo;
+    uint8_t channel[225]={1};
+    memcpy(channel+207,"MW1234",6);
+    char serial[17]{};
+    assert(decodeSerial(channel,sizeof channel,serial) && !strcmp(serial,"MW1234"));
+    assert(!decodeSerial(channel,224,serial) && serial[0]==0);
+    assert(!validSerial("a&auto=1") && !validSerial("12345678901234567") && validSerial("A-01_2"));
+    uint8_t report[59]={17};
+    auto put=[&](int offset,int value){memcpy(report+offset,&value,4);};
+    Mode selected;
+    assert(!decodeSignal(report,sizeof report).usable(false,selected));
+    assert(decodeSignal(report,58).state==Lock::Unknown);
+    assert(decodeSignal(nullptr,0).usable(false,selected));
+    assert(!decodeSignal(nullptr,0).usable(true,selected));
+    put(1,2);
+    assert(decodeSignal(report,sizeof report).state==Lock::Locking);
+    put(1,3); put(13,3840); put(17,2160);
+    for(const Mode rate : {Mode{},Mode{2,2,24,1},Mode{2,2,25,1},Mode{2,2,30000,1001},
+        Mode{2,2,30,1},Mode{2,2,50,1},Mode{2,2,60000,1001},Mode{2,2,60,1}}) {
+        put(30,int(rate.interval()));
+        const auto signal=decodeSignal(report,sizeof report);
+        assert(signal.detect(selected) && signal.usable(true,selected));
+        assert(selected.numerator==rate.numerator && selected.denominator==rate.denominator);
+        assert(selected.width==3840 && selected.height==2160);
+    }
+    put(30,417014);
+    auto input=decodeSignal(report,sizeof report);
+    assert(!input.usable(true,selected) && input.usable(false,selected)); // new input, fixed output
+    assert(input.detect(selected) && selected.legacyRate());
+    report[29]=1;
+    assert(!decodeSignal(report,sizeof report).detect(selected));
+    report[29]=0; report[42]=1;
+    assert(!decodeSignal(report,sizeof report).detect(selected));
+    report[42]=0; put(30,0);
+    assert(!decodeSignal(report,sizeof report).detect(selected));
+    put(30,166833); put(13,4097);
+    assert(!decodeSignal(report,sizeof report).detect(selected));
+    assert(selected.legacyRate());
+    puts("PASS: USB status reports, serial, lock, loss, SDI rate detection and fixed-mode mismatch.");
+}
 int main() {
+    testStatus();
     testModes();
     const uint8_t nv[]={16,235,0,0,235,16,0,0,128,128,0,0};
     uint8_t dst[16]={};

@@ -19,7 +19,7 @@ mkdir "%TEST%\Content" || exit /b 1
 pushd "%TEST%" || exit /b 1
 cl /nologo /std:c++17 /EHsc /O2 /MT /W4 "%ROOT%\Tests\ConvertTests.cpp" /Fe:ConvertTests.exe || goto :fail
 ConvertTests.exe || goto :fail
-cl /nologo /std:c++17 /EHsc /O2 /MT /W4 "%ROOT%\Tests\DirectShowTests.cpp" /Fe:DirectShowTests.exe /link ole32.lib oleaut32.lib strmiids.lib uuid.lib user32.lib || goto :fail
+cl /nologo /std:c++17 /EHsc /O2 /MT /W4 "%ROOT%\Tests\DirectShowTests.cpp" /Fe:DirectShowTests.exe /link ole32.lib oleaut32.lib strmiids.lib uuid.lib user32.lib hid.lib cfgmgr32.lib || goto :fail
 DirectShowTests.exe || goto :fail
 xcopy "%ROOT%\Tests\HostProject\*" "%TEST%\" /E /I /Q /Y || goto :fail
 xcopy "%ROOT%\Plugin\MagewellDirect\*" "%TEST%\Plugins\MagewellDirect\" /E /I /Q /Y || goto :fail

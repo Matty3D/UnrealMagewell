@@ -1,8 +1,5 @@
 #include "MagewellMediaSourceFactory.h"
 #include "AssetTypeCategories.h"
-#include "Modules/ModuleManager.h"
-
-IMPLEMENT_MODULE(FDefaultModuleImpl, MagewellDirectEditor)
 
 UMagewellMediaSourceFactory::UMagewellMediaSourceFactory()
 {

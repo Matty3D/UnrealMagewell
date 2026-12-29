@@ -5,6 +5,46 @@
 #include "MediaSource.h"
 #include "MagewellMediaSource.generated.h"
 
+class UMediaPlayer;
+
+UENUM(BlueprintType)
+enum class EMagewellSignalState : uint8
+{
+    Inactive, Searching, NoDevice, MultipleDevices, StatusUnavailable, NoSignal, Unsupported, Locking, Locked
+};
+
+/** Current hardware readout. USB mode is populated only after DirectShow connects. */
+USTRUCT(BlueprintType)
+struct MAGEWELLDIRECT_API FMagewellCaptureStatus
+{
+    GENERATED_BODY()
+
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    EMagewellSignalState SignalState = EMagewellSignalState::Inactive;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FString DeviceSerial;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FIntPoint InputSize = FIntPoint::ZeroValue;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FFrameRate InputRate = FFrameRate(0,1);
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    bool bInterlaced = false;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    bool bSegmentedFrame = false;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FIntPoint UsbSize = FIntPoint::ZeroValue;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FFrameRate UsbRate = FFrameRate(0,1);
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FString PixelFormat;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    bool bUsingFallback = false;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    bool bReopenToMatch = false;
+    UPROPERTY(BlueprintReadOnly, Category="Magewell")
+    FString Summary;
+};
+
 UENUM(BlueprintType)
 enum class EMagewellMediaInput : uint8
 {
@@ -35,6 +75,19 @@ public:
     /** Close and reopen the player after changing source settings. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Magewell")
     EMagewellMediaInput Input = EMagewellMediaInput::SDI;
+
+    /** Match the locked progressive SDI input once on Open. Reopen to adopt a new input mode.
+        Resolution and Frame Rate below set the bars format if detection fails. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Magewell", meta=(EditCondition="Input == EMagewellMediaInput::SDI"))
+    bool bDetectOnOpen = false;
+
+    /** Optional hardware serial number. Leave empty for a single connected device. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Magewell", meta=(EditCondition="Input == EMagewellMediaInput::SDI"))
+    FString DeviceSerial;
+
+    /** Read the player's current local signal state without opening a device. */
+    UFUNCTION(BlueprintPure, Category="Magewell", meta=(DisplayName="Get Magewell Capture Status"))
+    static FMagewellCaptureStatus GetCaptureStatus(UMediaPlayer* Player);
 
     /** Requested USB output size. The device must support this size and frame rate together. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Magewell")

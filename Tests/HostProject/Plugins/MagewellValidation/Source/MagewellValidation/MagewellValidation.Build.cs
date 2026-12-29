@@ -6,7 +6,7 @@ public class MagewellValidation : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
             "Core", "CoreUObject", "Engine", "RHI", "RenderCore", "UnrealEd", "MagewellDirect",
-            "MediaAssets", "MediaPlate", "Media"
+            "MediaAssets", "MediaPlate", "Media", "Slate", "SlateCore"
         });
     }
 }

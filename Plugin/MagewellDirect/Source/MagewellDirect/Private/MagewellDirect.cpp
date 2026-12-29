@@ -1,6 +1,10 @@
 #include "Modules/ModuleManager.h"
 #include "MagewellSource.h"
 #include "MagewellVideo.h"
+#include "MagewellSignal.h"
+#include "MediaPlayer.h"
+#include "MediaPlayerFacade.h"
+#include "Misc/ScopeLock.h"
 #include "IMediaCache.h"
 #include "IMediaControls.h"
 #include "IMediaEventSink.h"
@@ -19,14 +23,32 @@ DEFINE_LOG_CATEGORY_STATIC(LogMagewellMedia, Log, All);
 namespace MagewellMedia
 {
 const FGuid PlayerId(0x269a3f86, 0x9bfd4983, 0x840bde60, 0x99e19b1f);
-bool ParseUrl(const FString& Url, FString& Route, MagewellVideo::Mode& Mode)
+bool ParseUrl(const FString& Url, FString& Route, MagewellVideo::Mode& Mode, FMagewellOptions& Options)
 {
     Mode = {};
+    Options = {};
     FString Query;
     if (Url.Split(TEXT("?"), &Route, &Query))
     {
-        if (!Query.RemoveFromStart(TEXT("mode="), ESearchCase::CaseSensitive) ||
-            !MagewellVideo::parseMode(*Query, Mode)) return false;
+        TArray<FString> Parts;
+        Query.ParseIntoArray(Parts,TEXT("&"),false);
+        bool bHasMode = false;
+        if (Query.IsEmpty() || Parts.Num() > 3) return false;
+        for (FString& Part : Parts)
+        {
+            if (!bHasMode && Part.RemoveFromStart(TEXT("mode="), ESearchCase::CaseSensitive))
+            {
+                if (!MagewellVideo::parseMode(*Part, Mode)) return false;
+                bHasMode = true;
+            }
+            else if (!Options.bDetect && Part.Equals(TEXT("auto=1"), ESearchCase::CaseSensitive))
+                Options.bDetect = true;
+            else if (Options.Serial.IsEmpty() && Part.RemoveFromStart(TEXT("serial="), ESearchCase::CaseSensitive)
+                && MagewellVideo::validSerial(*Part)) Options.Serial = Part;
+            else return false;
+        }
+        if ((Options.bDetect || !Options.Serial.IsEmpty()) &&
+            Route != TEXT("magewell://sdi") && Route != TEXT("magewell://sdi-only")) return false;
     }
     else Route = Url;
     return Route == TEXT("magewell://sdi") || Route == TEXT("magewell://sdi-only") ||
@@ -61,12 +83,13 @@ public:
     bool Open(const FString& InUrl, const IMediaOptions*) override
     {
         Close();
-        if (!ParseUrl(InUrl, Route, Mode) || IsRunningDedicatedServer()) return false;
+        FMagewellOptions Options;
+        if (!ParseUrl(InUrl, Route, Mode, Options) || IsRunningDedicatedServer()) return false;
         Url = InUrl;
         if (Route != TEXT("magewell://idle"))
         {
             Pool = MakeUnique<TMediaObjectPool<FSample>>(4u);
-            Source = FMagewellSource::Start(Mode, Route == TEXT("magewell://bars") || Route == TEXT("magewell://bars-node"));
+            Source = FMagewellSource::Start(Mode, Route == TEXT("magewell://bars") || Route == TEXT("magewell://bars-node"), Options);
             if (!Source)
             {
                 Pool.Reset();
@@ -81,12 +104,59 @@ public:
         Frames = 0;
         TimeTicks = 0;
         bSelected = true;
+        if (Options.bDetect)
+        {
+            State = EMediaState::Preparing;
+            return true;
+        }
+        FinishOpen();
+        return true;
+    }
+
+    void FinishOpen()
+    {
         State = EMediaState::Paused;
         UE_LOG(LogMagewellMedia, Log, TEXT("Opened %s. %s. %s"), *Url, *GetInfo(),
             Source ? TEXT("Waiting for first sample.") : TEXT("Node does not match. No device opened."));
         Sink.ReceiveMediaEvent(EMediaEvent::TracksChanged);
         Sink.ReceiveMediaEvent(EMediaEvent::MediaOpened);
-        return true;
+    }
+
+    void TickInput(FTimespan, FTimespan) override
+    {
+        if (!Source || (Route != TEXT("magewell://sdi") && Route != TEXT("magewell://sdi-only"))) return;
+        const auto ViewState = Source->Snapshot();
+        {
+            FScopeLock Lock(&StatusGuard);
+            Status = ViewState.Status;
+        }
+        if (State == EMediaState::Preparing && ViewState.bReady)
+        {
+            // No samples or track events before this session's mode has been chosen.
+            Mode = ViewState.Format;
+            FinishOpen();
+        }
+    }
+
+    FMagewellCaptureStatus ReadStatus() const
+    {
+        FScopeLock Lock(&StatusGuard);
+        auto Result = Status;
+        Result.bUsingFallback = bFallback.load();
+        const FString StateName = StaticEnum<EMagewellSignalState>()->GetNameStringByValue(int64(Result.SignalState));
+        auto Describe = [](FIntPoint Size, FFrameRate Rate, const TCHAR* Scan) -> FString
+        {
+            if (Size.X <= 0 || Size.Y <= 0 || Rate.Numerator <= 0) return TEXT("—");
+            return FString::Printf(TEXT("%d×%d%s %.3f"),Size.X,Size.Y,Scan,Rate.AsDecimal());
+        };
+        Result.Summary = FString::Printf(TEXT("%s  |  %s  |  SDI %s  |  USB %s %s%s%s"),
+            Result.DeviceSerial.IsEmpty() ? TEXT("Magewell") : *Result.DeviceSerial, *StateName,
+            *Describe(Result.InputSize,Result.InputRate,Result.bSegmentedFrame ? TEXT("PsF") :
+                Result.bInterlaced ? TEXT("i") : TEXT("p")),
+            *Describe(Result.UsbSize,Result.UsbRate,TEXT("p")), *Result.PixelFormat,
+            Result.bUsingFallback ? TEXT("  |  Fallback bars") : TEXT(""),
+            Result.bReopenToMatch ? TEXT("  |  Reopen with a locked progressive input") : TEXT(""));
+        return Result;
     }
 
     bool Open(const TSharedRef<FArchive, ESPMode::ThreadSafe>&, const FString&, const IMediaOptions*) override
@@ -101,6 +171,10 @@ public:
         Bars.Reset();
         bFallback = false;
         Source.Reset();
+        {
+            FScopeLock Lock(&StatusGuard);
+            Status = {};
+        }
         Samples.FlushSamples();
         Pool.Reset();
         UE_LOG(LogMagewellMedia, Log, TEXT("Closed %s after %lld samples."), *Url, Frames.load());
@@ -164,8 +238,7 @@ public:
     }
     FString GetStats() const override
     {
-        return FString::Printf(TEXT("%s | Video samples submitted: %lld"),
-            bFallback ? TEXT("Colour bars (fallback)") : *Url, Frames.load());
+        return FString::Printf(TEXT("%s | Video samples submitted: %lld"), *ReadStatus().Summary, Frames.load());
     }
 
 private:
@@ -191,7 +264,7 @@ private:
     bool SetLooping(bool bLoop) override { return !bLoop; }
     bool SetRate(float Rate) override
     {
-        if (State == EMediaState::Closed || (Rate != 0.0f && Rate != 1.0f)) return false;
+        if (State == EMediaState::Closed || State == EMediaState::Preparing || (Rate != 0.0f && Rate != 1.0f)) return false;
         if (Rate == GetRate()) return true;
         State = Rate == 1.0f ? EMediaState::Playing : EMediaState::Paused;
         Sink.ReceiveMediaEvent(Rate == 1.0f ? EMediaEvent::PlaybackResumed : EMediaEvent::PlaybackSuspended);
@@ -200,7 +273,7 @@ private:
 
     bool IsVideo(EMediaTrackType Type, int32 Index) const
     {
-        return Type == EMediaTrackType::Video && Index == 0 && State != EMediaState::Closed;
+        return Type == EMediaTrackType::Video && Index == 0 && State != EMediaState::Closed && State != EMediaState::Preparing;
     }
     bool GetAudioTrackFormat(int32, int32, FMediaAudioTrackFormat&) const override { return false; }
     int32 GetNumTracks(EMediaTrackType Type) const override { return IsVideo(Type, 0) ? 1 : 0; }
@@ -238,6 +311,8 @@ private:
     IMediaCache Cache;
     IMediaView View;
     FMediaSamples Samples{1, 1};
+    mutable FCriticalSection StatusGuard;
+    FMagewellCaptureStatus Status;
     TUniquePtr<TMediaObjectPool<FSample>> Pool;
     TUniquePtr<FMagewellSource> Source;
     TUniquePtr<FMagewellSource> Bars;
@@ -268,7 +343,8 @@ public:
     {
         FString Route;
         MagewellVideo::Mode Mode;
-        return ParseUrl(Url, Route, Mode);
+        FMagewellOptions Options;
+        return ParseUrl(Url, Route, Mode, Options);
     }
     TSharedPtr<IMediaPlayer, ESPMode::ThreadSafe> CreatePlayer(IMediaEventSink& Sink) override
     {
@@ -290,3 +366,11 @@ public:
 }
 
 IMPLEMENT_MODULE(MagewellMedia::FModule, MagewellDirect)
+
+FMagewellCaptureStatus UMagewellMediaSource::GetCaptureStatus(UMediaPlayer* Player)
+{
+    if (!IsValid(Player)) return {};
+    const auto Native = Player->GetPlayerFacade()->GetPlayer();
+    if (!Native || Native->GetPlayerPluginGUID() != MagewellMedia::PlayerId) return {};
+    return static_cast<MagewellMedia::FPlayer*>(Native.Get())->ReadStatus();
+}

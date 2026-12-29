@@ -10,6 +10,8 @@
 #include "Factories/Factory.h"
 #include "Engine/World.h"
 #include "ImageUtils.h"
+#include "Framework/Docking/TabManager.h"
+#include "Widgets/Docking/SDockTab.h"
 #include "IMediaAssetsModule.h"
 #include "MagewellMediaSource.h"
 #include "MediaPlate.h"
@@ -32,6 +34,7 @@ class FCheck final : public IAutomationLatentCommand
     TWeakObjectPtr<AMediaPlate> Plate;
     TStrongObjectPtr<UMagewellMediaSource> Source;
     TWeakObjectPtr<USceneCaptureComponent2D> Camera;
+    TSharedPtr<SDockTab> Monitor;
     int32 Step = 0;
     int32 LastMarker = -1;
     double Deadline = 0, ChangeTime = 0;
@@ -75,6 +78,16 @@ class FCheck final : public IAutomationLatentCommand
             GetTransientPackage(), NAME_None, RF_Transient, nullptr, GWarn)));
         if (!Source.IsValid()) return false;
         Test.TestEqual(TEXT("Legacy default"), Source->GetUrl(), FString(TEXT("magewell://sdi")));
+        Source->bDetectOnOpen = true;
+        Source->DeviceSerial = TEXT(" MW-LAB1 ");
+        Test.TestEqual(TEXT("Auto selection"), Source->GetUrl(), FString(TEXT("magewell://sdi?auto=1&serial=MW-LAB1")));
+        Source->RequiredNodeId = TEXT("OtherRenderNode");
+        Test.TestEqual(TEXT("No hardware options on remote nodes"), Source->GetUrl(), FString(TEXT("magewell://bars-node")));
+        Source->RequiredNodeId.Reset();
+        Source->DeviceSerial = TEXT("A&mode=1");
+        Test.TestFalse(TEXT("Reject invalid serial"), Source->Validate());
+        Source->DeviceSerial.Reset();
+        Source->bDetectOnOpen = false;
         Source->Resolution = EMagewellResolution::Custom;
         Source->CustomWidth = 1359;
         Test.TestFalse(TEXT("Reject odd width"), Source->Validate());
@@ -160,6 +173,7 @@ class FCheck final : public IAutomationLatentCommand
 
     bool Finish()
     {
+        if (Monitor) Monitor->RequestCloseTab();
         for (FEditorViewportClient* Client : GEditor->GetAllViewportClients())
             if (Client) Client->RemoveRealtimeOverride(RealtimeReason, false);
         if (Plate.IsValid())
@@ -251,6 +265,7 @@ public:
             Source->Resolution = EMagewellResolution::HD;
             Source->FrameRate = FFrameRate(50,1);
             Source->Input = EMagewellMediaInput::SDI;
+            Source->bDetectOnOpen = true;
             if (!FParse::Param(FCommandLine::Get(), TEXT("MagewellNoDevice")))
                 Source->RequiredNodeId = TEXT("OtherRenderNode");
             Dispatch(EMediaPlateEventState::Open);
@@ -260,7 +275,17 @@ public:
             if (!Ready(1280,720) || Now - ChangeTime < 1.65) return false;
             Test.TestEqual(TEXT("Fallback dimensions"), Player->GetVideoTrackDimensions(0,0), FIntPoint(1280,720));
             Test.TestEqual(TEXT("Fallback rate"), Player->GetVideoTrackFrameRate(0,0),50.f);
+            if (FParse::Param(FCommandLine::Get(), TEXT("MagewellNoDevice")))
+            {
+                const auto Status = UMagewellMediaSource::GetCaptureStatus(Player);
+                Test.TestTrue(TEXT("Auto open shows absent device and fallback"),
+                    Status.SignalState == EMagewellSignalState::NoDevice && Status.bUsingFallback &&
+                    Status.bReopenToMatch && Status.UsbSize == FIntPoint::ZeroValue);
+                Test.AddInfo(Status.Summary);
+            }
             LastMarker = Read(TEXT("Fallback"));
+            Monitor = FGlobalTabmanager::Get()->TryInvokeTab(FTabId(TEXT("MagewellSignalMonitor")));
+            Test.TestTrue(TEXT("Signal monitor opened"), Monitor.IsValid());
             ChangeTime = Now;
             break;
         case 11:

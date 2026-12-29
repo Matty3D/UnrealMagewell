@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include "MagewellConvert.h"
 #include "MagewellVideo.h"
+#include "MagewellUsb.h"
 
 namespace MwCapture {
 static void writeLog(const char* message);
@@ -297,8 +298,9 @@ static bool succeededAt(HRESULT hr,const char* stage) {
     if(SUCCEEDED(hr))return true;
     report("%s failed, HRESULT 0x%08lX",stage,static_cast<unsigned long>(hr)); return false;
 }
-static bool findSource(Com<IBaseFilter>& source) {
-    Com<ICreateDevEnum> devs;Com<IEnumMoniker> enumeration;Com<IMoniker> selected;
+inline bool findSource(Com<IMoniker>& selected, UsbStatus& usb, const char* serial, bool& ambiguous) {
+    Com<ICreateDevEnum> devs;Com<IEnumMoniker> enumeration;
+    std::wstring selectedPath;
     if(!succeededAt(CoCreateInstance(CLSID_SystemDeviceEnum,nullptr,CLSCTX_INPROC_SERVER,IID_ICreateDevEnum,devs.out()),"Create device enumerator"))return false;
     if(devs->CreateClassEnumerator(CLSID_VideoInputDeviceCategory,enumeration.put(),0)!=S_OK){
         writeLog("No DirectShow video sources.");return false;
@@ -313,13 +315,24 @@ static bool findSource(Com<IBaseFilter>& source) {
             CharLowerBuffW(value.bstrVal,SysStringLen(value.bstrVal));
             match=wcsstr(value.bstrVal,L"vid_2935&pid_0016")!=nullptr;
         }
+        const std::wstring path = match ? value.bstrVal : L"";
         VariantClear(&value);
         if(!match)continue;
-        if(selected.p){writeLog("Multiple Magewell 2935:0016 devices. Connect just one for this build.");return false;}
+        const bool hasStatus=usb.open(path.c_str());
+        if(hasStatus)report("Found USB Capture SDI 4K Pro serial %s.",usb.serial);
+        if(*serial && (!hasStatus || _stricmp(serial,usb.serial)!=0))continue;
+        if(selected.p){
+            ambiguous=true;
+            writeLog("Multiple matching devices. Specify a unique Magewell serial number.");
+            return false;
+        }
+        selectedPath=path;
         item->AddRef();selected.p=item.p;
     }
-    if(!selected.p){writeLog("USB Capture SDI 4K Pro 2935:0016 not detected on this PC.");return false;}
-    return succeededAt(selected->BindToObject(nullptr,nullptr,IID_IBaseFilter,source.out()),"Open Magewell");
+    if(!selected.p){writeLog("No USB Capture SDI 4K Pro matching the requested device.");return false;}
+    if(*serial)usb.open(selectedPath.c_str());
+    if (*serial && _stricmp(serial,usb.serial)!=0) return false;
+    return true;
 }
 
 struct Graph {
@@ -342,8 +355,8 @@ struct Graph {
             if(source.p)graph->RemoveFilter(source.p);
         }
     }
-    bool setup(FrameSink& target) {
-        if(!findSource(source) ||
+    bool setup(FrameSink& target, IMoniker* selected) {
+        if(!succeededAt(selected->BindToObject(nullptr,nullptr,IID_IBaseFilter,source.out()),"Open Magewell") ||
            !succeededAt(CoCreateInstance(CLSID_FilterGraph,nullptr,CLSCTX_INPROC_SERVER,IID_IGraphBuilder,graph.out()),"Create graph") ||
            !succeededAt(CoCreateInstance(CLSID_CaptureGraphBuilder2,nullptr,CLSCTX_INPROC_SERVER,IID_ICaptureGraphBuilder2,builder.out()),"Create builder") ||
            !succeededAt(builder->SetFiltergraph(graph.p),"Attach builder") ||

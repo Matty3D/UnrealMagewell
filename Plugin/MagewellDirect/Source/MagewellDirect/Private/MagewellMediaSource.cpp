@@ -1,11 +1,14 @@
 #include "MagewellMediaSource.h"
 #include "MagewellVideo.h"
+#include "MagewellSignal.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 
 static bool GetMode(const UMagewellMediaSource& Source, MagewellVideo::Mode& Mode)
 {
     if (Source.Input != EMagewellMediaInput::SDI && Source.Input != EMagewellMediaInput::ColourBars) return false;
+    const FString Serial = Source.DeviceSerial.TrimStartAndEnd();
+    if (Source.Input == EMagewellMediaInput::SDI && !Serial.IsEmpty() && !MagewellVideo::validSerial(*Serial)) return false;
     FIntPoint Size;
     switch (Source.Resolution)
     {
@@ -44,6 +47,16 @@ FString UMagewellMediaSource::GetUrl() const
     }
     if (Mode.width != 1920 || Mode.height != 1080 || !Mode.legacyRate())
         Url.Appendf(TEXT("?mode=%dx%d@%d/%d"), Mode.width, Mode.height, Mode.numerator, Mode.denominator);
+    if (Url.StartsWith(TEXT("magewell://sdi")))
+    {
+        const FString Serial = DeviceSerial.TrimStartAndEnd();
+        if (bDetectOnOpen) Url += Url.Contains(TEXT("?")) ? TEXT("&auto=1") : TEXT("?auto=1");
+        if (!Serial.IsEmpty())
+        {
+            Url += Url.Contains(TEXT("?")) ? TEXT("&serial=") : TEXT("?serial=");
+            Url += Serial;
+        }
+    }
     return Url;
 }
 
