@@ -2,6 +2,7 @@
 #include "MagewellBars.h"
 #include "HAL/Event.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
 #include "Misc/ScopeLock.h"
@@ -29,10 +30,10 @@ static void writeLog(const char* Message)
 class FSource final : public FMagewellSource, public FRunnable, public FrameSink
 {
 public:
-    explicit FSource(bool bTest) : bBars(bTest)
+    FSource(Mode InFormat, bool bTest) : Format(InFormat), bBars(bTest)
     {
-        Back.SetNumUninitialized(MagewellVideo::Bytes);
-        Pending.SetNumUninitialized(MagewellVideo::Bytes);
+        Back.SetNumUninitialized(Format.bytes());
+        Pending.SetNumUninitialized(Format.bytes());
         Quit = FPlatformProcess::GetSynchEventFromPool(true);
         Worker = FRunnableThread::Create(this, TEXT("MagewellCapture"));
         if (!Worker)
@@ -56,7 +57,7 @@ public:
 
     bool Read(TArray<uint8>& Destination, uint64& OutTime) override
     {
-        if (!Guard.TryLock()) return false;
+        if (Destination.Num() != Format.bytes() || !Guard.TryLock()) return false;
         const uint64 Now = ::GetTickCount64();
         const bool bFresh = PendingTime != 0 && Now - PendingTime < 1000;
         if (bFresh)
@@ -73,16 +74,23 @@ public:
     {
         if (bBars)
         {
-            const uint64 Start = ::GetTickCount64();
+            const double Epoch = FPlatformTime::Seconds();
+            uint64 NextIndex = 0;
             do
             {
-                const uint64 Now = ::GetTickCount64();
-                const uint64 FrameIndex = (Now - Start) * 24 / 1001;
-                renderBars(Back.GetData(), FrameIndex);
-                Publish(Now);
-                const uint64 Next = Start + ((FrameIndex + 1) * 1001 + 23) / 24;
-                const uint64 After = ::GetTickCount64();
-                if (Quit->Wait(Next > After ? uint32(Next - After) : 0u)) break;
+                // Recheck early wakes, skip missed frames and never accumulate rounding error.
+                const double Elapsed = FPlatformTime::Seconds() - Epoch;
+                const double Remaining = double(NextIndex) * Format.denominator / Format.numerator - Elapsed;
+                if (Remaining > 0)
+                {
+                    if (Quit->Wait(uint32(FMath::CeilToInt(Remaining * 1000.0)))) break;
+                    continue;
+                }
+                const uint64 Index = FMath::Max(NextIndex, uint64(Elapsed * Format.numerator / Format.denominator));
+                renderBars(Back.GetData(), Index, Format);
+                Publish(::GetTickCount64());
+                NextIndex = Index + 1;
+                if (Quit->Wait(0u)) break;
             } while (true);
             return 0;
         }
@@ -100,14 +108,15 @@ public:
 private:
     void Capture()
     {
-        for (const Kind Mode : { Kind::NV12, Kind::YUY2, Kind::RGB32 })
+        for (const Kind PixelKind : { Kind::NV12, Kind::YUY2, Kind::RGB32 })
         {
             if (Quit->Wait(0u)) return;
-            Graph Session;
+            Graph Session(Format);
             if (!Session.setup(*this)) return;
-            if (!Session.connect(Mode))
+            if (!Session.connect(PixelKind))
             {
-                report("No usable %s connection.", label(Mode));
+                report("No usable %s connection for %dx%d at %d/%d fps.", label(PixelKind),
+                    Format.width, Format.height, Format.numerator, Format.denominator);
                 continue;
             }
             LastSample.store(::GetTickCount64());
@@ -118,7 +127,7 @@ private:
                 const uint64 Last = LastSample.load();
                 if (::GetTickCount64() - Last >= 8000)
                 {
-                    report("No usable %s frames in eight seconds. Trying next format.", label(Mode));
+                    report("No usable %s frames in eight seconds. Trying next format.", label(PixelKind));
                     break;
                 }
             }
@@ -150,6 +159,7 @@ private:
         PendingTime = Time;
     }
 
+    const Mode Format;
     const bool bBars;
     FCriticalSection Guard;
     TArray<uint8> Back, Pending;
@@ -161,7 +171,8 @@ private:
 };
 }
 
-TUniquePtr<FMagewellSource> FMagewellSource::Start(bool bColourBars)
+TUniquePtr<FMagewellSource> FMagewellSource::Start(MagewellVideo::Mode Format, bool bColourBars)
 {
-    return MakeUnique<MwCapture::FSource>(bColourBars);
+    if (!Format.valid()) return nullptr;
+    return MakeUnique<MwCapture::FSource>(Format, bColourBars);
 }

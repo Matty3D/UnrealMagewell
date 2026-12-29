@@ -74,6 +74,19 @@ class FCheck final : public IAutomationLatentCommand
         Source.Reset(Cast<UMagewellMediaSource>(Factory->FactoryCreateNew(UMagewellMediaSource::StaticClass(),
             GetTransientPackage(), NAME_None, RF_Transient, nullptr, GWarn)));
         if (!Source.IsValid()) return false;
+        Test.TestEqual(TEXT("Legacy default"), Source->GetUrl(), FString(TEXT("magewell://sdi")));
+        Source->Resolution = EMagewellResolution::Custom;
+        Source->CustomWidth = 1359;
+        Test.TestFalse(TEXT("Reject odd width"), Source->Validate());
+        Test.TestTrue(TEXT("Invalid mode has no URL"), Source->GetUrl().IsEmpty());
+        Source->CustomWidth = 1360;
+        Source->CustomHeight = 768;
+        Source->FrameRate = FFrameRate(24,1);
+        Source->bFallbackToColourBars = false;
+        Test.TestEqual(TEXT("Custom SDI only"), Source->GetUrl(), FString(TEXT("magewell://sdi-only?mode=1360x768@24/1")));
+        Source->Resolution = EMagewellResolution::FullHD;
+        Source->FrameRate = FFrameRate(24000,1001);
+        Source->bFallbackToColourBars = true;
         Source->RequiredNodeId = TEXT("OtherRenderNode");
         Test.TestEqual(TEXT("Wrong node does not open hardware"), Source->GetUrl(), FString(TEXT("magewell://bars-node")));
         Source->bFallbackToColourBars = false;
@@ -178,16 +191,17 @@ public:
         auto* Component = Plate->MediaPlateComponent.Get();
         auto* Player = Component->GetMediaPlayer();
         if (!Player) { Test.AddError(TEXT("Missing plate player")); return Finish(); }
-        auto Ready = [&]()
+        auto Ready = [&](int32 W, int32 H)
         {
             auto* Texture = Component->GetMediaTexture();
             return Player->IsPlaying() && Player->GetTime() > FTimespan::FromSeconds(0.4) &&
-                Texture && Texture->GetWidth()==1920 && Texture->GetHeight()==1080;
+                Texture && Texture->GetWidth()==W && Texture->GetHeight()==H;
         };
         switch (Step)
         {
         case 1:
-            if (!Ready()) return false;
+            if (!Ready(1920,1080)) return false;
+            Test.TestTrue(TEXT("Default rate"), FMath::IsNearlyEqual(Player->GetVideoTrackFrameRate(0,0),24000.f/1001.f));
             Test.TestEqual(TEXT("Native player"), Player->GetPlayerName(), FName(TEXT("MagewellDirect")));
             Test.TestEqual(TEXT("Track dimensions"), Player->GetVideoTrackDimensions(0,0), FIntPoint(1920,1080));
             LastMarker = Read(TEXT("Open"));
@@ -215,18 +229,46 @@ public:
             break;
         case 6:
             if (!Player->IsClosed()) return false;
+            Source->Resolution = EMagewellResolution::UHD;
+            Source->FrameRate = FFrameRate(60000,1001);
+            Test.TestEqual(TEXT("UHD bars URL"), Source->GetUrl(), FString(TEXT("magewell://bars?mode=3840x2160@60000/1001")));
+            Dispatch(EMediaPlateEventState::Open);
+            break;
+        case 7:
+            if (!Ready(3840,2160)) return false;
+            Test.TestEqual(TEXT("Reopened dimensions"), Player->GetVideoTrackDimensions(0,0), FIntPoint(3840,2160));
+            Test.TestTrue(TEXT("Reopened rate"), FMath::IsNearlyEqual(Player->GetVideoTrackFrameRate(0,0),60000.f/1001.f));
+            LastMarker = Read(TEXT("UHD"));
+            ChangeTime = Now;
+            break;
+        case 8:
+            if (Now - ChangeTime < 0.5) return false;
+            Test.TestTrue(TEXT("UHD motion"), LastMarker != Read(TEXT("UHDMoving")));
+            Dispatch(EMediaPlateEventState::Close);
+            break;
+        case 9:
+            if (!Player->IsClosed()) return false;
+            Source->Resolution = EMagewellResolution::HD;
+            Source->FrameRate = FFrameRate(50,1);
             Source->Input = EMagewellMediaInput::SDI;
             if (!FParse::Param(FCommandLine::Get(), TEXT("MagewellNoDevice")))
                 Source->RequiredNodeId = TEXT("OtherRenderNode");
             Dispatch(EMediaPlateEventState::Open);
             ChangeTime = Now;
             break;
-        case 7:
-            if (!Ready() || Now - ChangeTime < 1.65) return false;
-            Read(TEXT("Fallback"));
+        case 10:
+            if (!Ready(1280,720) || Now - ChangeTime < 1.65) return false;
+            Test.TestEqual(TEXT("Fallback dimensions"), Player->GetVideoTrackDimensions(0,0), FIntPoint(1280,720));
+            Test.TestEqual(TEXT("Fallback rate"), Player->GetVideoTrackFrameRate(0,0),50.f);
+            LastMarker = Read(TEXT("Fallback"));
+            ChangeTime = Now;
+            break;
+        case 11:
+            if (Now - ChangeTime < 0.5) return false;
+            Test.TestTrue(TEXT("Fallback motion"), LastMarker != Read(TEXT("FallbackMoving")));
             Dispatch(EMediaPlateEventState::Close);
             break;
-        case 8:
+        case 12:
             if (!Player->IsClosed()) return false;
             Test.TestEqual(TEXT("No level dirty state change during transport"), World->GetPackage()->IsDirty(), bDirtyBefore);
             Test.TestTrue(TEXT("Editor only, no PIE"), !GEditor->PlayWorld);

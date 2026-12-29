@@ -2,7 +2,6 @@
 #pragma once
 #include <stdarg.h>
 #include <stdio.h>
-#include <math.h>
 #include "MagewellConvert.h"
 #include "MagewellVideo.h"
 
@@ -54,29 +53,48 @@ static HRESULT copyType(AM_MEDIA_TYPE& dest, const AM_MEDIA_TYPE& src) {
     return S_OK;
 }
 static const char* label(Kind k) {return k==Kind::NV12 ? "NV12" : k==Kind::YUY2 ? "YUY2" : "RGB32";}
-static bool describe(AM_MEDIA_TYPE mt, Image& info, REFERENCE_TIME*& period) {
-    if (mt.majortype!=MEDIATYPE_Video || !mt.pbFormat) return false;
+static bool describe(const AM_MEDIA_TYPE& mt, const Mode& mode, Image& info, REFERENCE_TIME*& period) {
+    if (!mode.valid() || mt.majortype!=MEDIATYPE_Video || !mt.pbFormat) return false;
+    const int width=mode.width, height=mode.height;
+    RECT visible{};
     BITMAPINFOHEADER* bm=nullptr;
     if(mt.formattype==FORMAT_VideoInfo && mt.cbFormat>=sizeof(VIDEOINFOHEADER)) {
         auto* v=reinterpret_cast<VIDEOINFOHEADER*>(mt.pbFormat);
-        bm=&v->bmiHeader;period=&v->AvgTimePerFrame;
+        bm=&v->bmiHeader;period=&v->AvgTimePerFrame;visible=v->rcSource;
     } else if(mt.formattype==FORMAT_VideoInfo2 && mt.cbFormat>=sizeof(VIDEOINFOHEADER2)) {
         auto* v=reinterpret_cast<VIDEOINFOHEADER2*>(mt.pbFormat);
         if(v->dwInterlaceFlags & AMINTERLACE_IsInterlaced)return false;
-        bm=&v->bmiHeader;period=&v->AvgTimePerFrame;
+        bm=&v->bmiHeader;period=&v->AvgTimePerFrame;visible=v->rcSource;
     } else return false;
-    if(bm->biWidth!=Width || (bm->biHeight!=Height && bm->biHeight!=-Height))return false;
-    if(mt.subtype==MEDIASUBTYPE_NV12)info={Kind::NV12,Width,Height,Width,false};
-    else if(mt.subtype==MEDIASUBTYPE_YUY2)info={Kind::YUY2,Width,Height,Width*2,false};
-    else if(mt.subtype==MEDIASUBTYPE_RGB32)info={Kind::RGB32,Width,Height,Width*4,bm->biHeight>0};
+    if(bm->biSize<sizeof(*bm) || bm->biWidth!=width || (bm->biHeight!=height && bm->biHeight!=-height))return false;
+    if(visible.left || visible.top || ((visible.right || visible.bottom) &&
+        (visible.right!=width || visible.bottom!=height)))return false;
+    // DirectShow YUV is top-down regardless of the height sign.
+    if(mt.subtype==MEDIASUBTYPE_NV12)info={Kind::NV12,width,height,width,false};
+    else if(mt.subtype==MEDIASUBTYPE_YUY2)info={Kind::YUY2,width,height,width*2,false};
+    else if(mt.subtype==MEDIASUBTYPE_RGB32)info={Kind::RGB32,width,height,width*4,bm->biHeight>0};
     else return false;
-    const unsigned rows=info.kind==Kind::NV12 ? Height*3/2 : Height;
-    const unsigned pitch=bm->biSizeImage/rows;
-    if (pitch*rows==bm->biSizeImage && pitch>unsigned(info.stride) && pitch<=32768)info.stride=int(pitch);
+    const unsigned rows=info.kind==Kind::NV12 ? height*3/2 : height;
+    const unsigned size=bm->biSizeImage ? bm->biSizeImage : mt.lSampleSize;
+    if(size) {
+        const unsigned pitch=size/rows;
+        if(size%rows || pitch<unsigned(info.stride) || pitch>32768 ||
+           (mt.lSampleSize && mt.lSampleSize<size))return false;
+        info.stride=int(pitch);
+    }
     return true;
 }
-static bool fractional(REFERENCE_TIME ticks) {
-    return ticks>0 && fabs(10000000.0/double(ticks)-24000.0/1001.0)<0.01;
+static bool accepts(const AM_MEDIA_TYPE& mt, const Mode& mode, Image& info, const char* stage) {
+    REFERENCE_TIME* period=nullptr;
+    if(!describe(mt,mode,info,period)) {
+        if(stage)report("%s: expected progressive %dx%d with supported pixel format, stride and size.",
+            stage,mode.width,mode.height);
+        return false;
+    }
+    if(mode.matches(*period))return true;
+    if(stage)report("%s: interval %lld x 100ns does not match %d/%d fps.",
+        stage,static_cast<long long>(*period),mode.numerator,mode.denominator);
+    return false;
 }
 // A one-pin renderer permits both VIDEOINFOHEADER and VIDEOINFOHEADER2.
 // The source pin and the graph are explicitly connected using its exact type.
@@ -124,9 +142,10 @@ class Receiver final : public IBaseFilter, public IAMFilterMiscFlags, public IPi
     AM_MEDIA_TYPE connected{};
     Image image{};
     FrameSink* output;
+    const Mode mode;
     SRWLOCK dataGuard=SRWLOCK_INIT;
 public:
-    explicit Receiver(FrameSink& target) : output(&target) {}
+    Receiver(FrameSink& target, Mode requested) : output(&target), mode(requested) {}
     void detach() {
         AcquireSRWLockExclusive(&dataGuard);
         output=nullptr;
@@ -185,11 +204,11 @@ public:
     STDMETHODIMP ReceiveConnection(IPin* p,const AM_MEDIA_TYPE* mt) override {
         if(!p||!mt)return E_POINTER;
         if(peer.p)return VFW_E_ALREADY_CONNECTED;
-        REFERENCE_TIME* period=nullptr;
-        if(!describe(*mt,image,period)||!fractional(*period))return VFW_E_TYPE_NOT_ACCEPTED;
+        if(!accepts(*mt,mode,image,"ReceiveConnection"))return VFW_E_TYPE_NOT_ACCEPTED;
         HRESULT hr=copyType(connected,*mt);if(FAILED(hr))return hr;
         p->AddRef();peer.p=p;
-        report("Connected 1920x1080 %s %.5f fps, interval %lld x 100ns, stride %d",label(image.kind),10000000.0/double(*period),static_cast<long long>(*period),image.stride);
+        report("Connected %dx%d %s %d/%d fps, stride %d",image.width,image.height,label(image.kind),
+            mode.numerator,mode.denominator,image.stride);
         return S_OK;
     }
     STDMETHODIMP Disconnect() override {
@@ -219,8 +238,8 @@ public:
         lstrcpyW(*s,L"In");return S_OK;
     }
     STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* t) override {
-        Image info{}; REFERENCE_TIME* period=nullptr;
-        return t && describe(*t,info,period) && fractional(*period) ? S_OK:S_FALSE;
+        Image info{};
+        return t && accepts(*t,mode,info,nullptr) ? S_OK:S_FALSE;
     }
     STDMETHODIMP EnumMediaTypes(IEnumMediaTypes** e) override {if(e)*e=nullptr;return E_NOTIMPL;}
     STDMETHODIMP QueryInternalConnections(IPin**,ULONG*) override {return E_NOTIMPL;}
@@ -249,16 +268,18 @@ public:
         if(!TryAcquireSRWLockExclusive(&dataGuard))return S_OK;
         if(!output){ReleaseSRWLockExclusive(&dataGuard);return S_FALSE;}
         Cap changed;
-        if(s->GetMediaType(&changed.mt)==S_OK && changed.mt) {
-            REFERENCE_TIME* period=nullptr;Image updated{};
-            if(!describe(*changed.mt,updated,period)||!fractional(*period)){
+        const HRESULT change=s->GetMediaType(&changed.mt);
+        if(change!=S_FALSE) {
+            Image updated{};
+            if(change!=S_OK || !changed.mt || !accepts(*changed.mt,mode,updated,"Sample format change")){
+                image={}; // Never interpret subsequent samples using stale dimensions.
                 ReleaseSRWLockExclusive(&dataGuard);return VFW_E_TYPE_NOT_ACCEPTED;
             }
             image=updated;
         }
         BYTE* ptr=nullptr;
         const LONG length=s->GetActualDataLength();
-        if(length>0 && length<=s->GetSize() && SUCCEEDED(s->GetPointer(&ptr)) && ptr)
+        if(image.stride && length>0 && length<=s->GetSize() && SUCCEEDED(s->GetPointer(&ptr)) && ptr)
             output->deliver(image,ptr,size_t(length));
         else output->skippedSample();
         ReleaseSRWLockExclusive(&dataGuard);
@@ -302,6 +323,8 @@ static bool findSource(Com<IBaseFilter>& source) {
 }
 
 struct Graph {
+    explicit Graph(Mode requested) : mode(requested) {}
+    const Mode mode;
     Com<IGraphBuilder> graph;
     Com<ICaptureGraphBuilder2> builder;
     Com<IBaseFilter> source;
@@ -328,7 +351,7 @@ struct Graph {
         IUnknown* src=static_cast<IBaseFilter*>(source.p);
         if(FAILED(builder->FindPin(src,PINDIR_OUTPUT,&PIN_CATEGORY_CAPTURE,&MEDIATYPE_Video,TRUE,0,pin.put())) &&
            !succeededAt(builder->FindPin(src,PINDIR_OUTPUT,nullptr,&MEDIATYPE_Video,TRUE,0,pin.put()),"Locate output pin"))return false;
-        sink.p=new Receiver(target);
+        sink.p=new Receiver(target,mode);
         if(!succeededAt(pin->QueryInterface(IID_IAMStreamConfig,config.out()),"Stream configuration") ||
            !succeededAt(graph->AddFilter(sink.p,L"Magewell receiver"),"Add receiver") ||
            !succeededAt(graph->QueryInterface(IID_IMediaControl,control.out()),"Media control") ||
@@ -347,22 +370,22 @@ struct Graph {
             Cap cap;memset(buffer,0,length);
             if(config->GetStreamCaps(i,&cap.mt,buffer)!=S_OK || !cap.mt)continue;
             Image im{}; REFERENCE_TIME* period=nullptr;
-            if(!describe(*cap.mt,im,period)||im.kind!=want)continue;
-            const bool native=fractional(*period);
+            if(!describe(*cap.mt,mode,im,period)||im.kind!=want)continue;
+            const bool native=mode.matches(*period);
             if(pass==0 && !native)continue;
             if(pass==1) {
                 if(native || size_t(length)<sizeof(VIDEO_STREAM_CONFIG_CAPS))continue;
                 auto* range=reinterpret_cast<VIDEO_STREAM_CONFIG_CAPS*>(buffer);
                 const auto minT=range->MinFrameInterval, maxT=range->MaxFrameInterval;
-                if(minT<=417083 && 417083<=maxT)*period=417083;
-                else if(minT<=417014 && 417014<=maxT)*period=417014;
-                else continue;
+                *period=mode.inRange(minT,maxT);
+                if(!*period)continue;
             }
-            report("Trying DirectShow capability %d: %s 1920x1080 %.5f fps",i,label(want),10000000.0/double(*period));
+            report("Trying DirectShow capability %d: %s %dx%d %.5f fps, interval %lld x 100ns",
+                i,label(want),mode.width,mode.height,10000000.0/double(*period),static_cast<long long>(*period));
             if(!succeededAt(config->SetFormat(cap.mt),"SetFormat"))continue;
             Cap selected;
-            if(FAILED(config->GetFormat(&selected.mt))||!selected.mt||
-               !describe(*selected.mt,im,period)||im.kind!=want||!fractional(*period)){
+            if(config->GetFormat(&selected.mt)!=S_OK||!selected.mt||
+               !accepts(*selected.mt,mode,im,"GetFormat")||im.kind!=want){
                 writeLog("Driver did not confirm the requested mode.");continue;
             }
             ok=succeededAt(graph->ConnectDirect(pin.p,static_cast<IPin*>(sink.p),selected.mt),"ConnectDirect");

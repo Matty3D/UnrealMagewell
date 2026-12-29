@@ -19,28 +19,34 @@ DEFINE_LOG_CATEGORY_STATIC(LogMagewellMedia, Log, All);
 namespace MagewellMedia
 {
 const FGuid PlayerId(0x269a3f86, 0x9bfd4983, 0x840bde60, 0x99e19b1f);
-constexpr float FrameRate = 24000.0f / 1001.0f;
-
-bool SupportsUrl(const FString& Url)
+bool ParseUrl(const FString& Url, FString& Route, MagewellVideo::Mode& Mode)
 {
-    return Url == TEXT("magewell://sdi") || Url == TEXT("magewell://sdi-only") ||
-        Url == TEXT("magewell://bars") || Url == TEXT("magewell://bars-node") || Url == TEXT("magewell://idle");
+    Mode = {};
+    FString Query;
+    if (Url.Split(TEXT("?"), &Route, &Query))
+    {
+        if (!Query.RemoveFromStart(TEXT("mode="), ESearchCase::CaseSensitive) ||
+            !MagewellVideo::parseMode(*Query, Mode)) return false;
+    }
+    else Route = Url;
+    return Route == TEXT("magewell://sdi") || Route == TEXT("magewell://sdi-only") ||
+        Route == TEXT("magewell://bars") || Route == TEXT("magewell://bars-node") || Route == TEXT("magewell://idle");
 }
 
 // The pool returns a buffer for reuse only after the Media Texture has released it.
 class FSample final : public IMediaTextureSample, public IMediaPoolable
 {
 public:
-    FSample() { Pixels.SetNumUninitialized(MagewellVideo::Bytes); }
+    MagewellVideo::Mode Mode;
     TArray<uint8> Pixels;
     FTimespan Time = FTimespan::Zero();
 
     const void* GetBuffer() override { return Pixels.GetData(); }
-    FIntPoint GetDim() const override { return FIntPoint(MagewellVideo::Width, MagewellVideo::Height); }
+    FIntPoint GetDim() const override { return FIntPoint(Mode.width, Mode.height); }
     FIntPoint GetOutputDim() const override { return GetDim(); }
-    FTimespan GetDuration() const override { return FTimespan::FromSeconds(1001.0 / 24000.0); }
+    FTimespan GetDuration() const override { return FTimespan(Mode.interval()); }
     EMediaTextureSampleFormat GetFormat() const override { return EMediaTextureSampleFormat::CharBGRA; }
-    uint32 GetStride() const override { return MagewellVideo::Pitch; }
+    uint32 GetStride() const override { return Mode.pitch(); }
     FRHITexture* GetTexture() const override { return nullptr; }
     FMediaTimeStamp GetTime() const override { return FMediaTimeStamp(Time); }
     bool IsCacheable() const override { return false; }
@@ -55,12 +61,12 @@ public:
     bool Open(const FString& InUrl, const IMediaOptions*) override
     {
         Close();
-        if (!SupportsUrl(InUrl) || IsRunningDedicatedServer()) return false;
+        if (!ParseUrl(InUrl, Route, Mode) || IsRunningDedicatedServer()) return false;
         Url = InUrl;
-        if (Url != TEXT("magewell://idle"))
+        if (Route != TEXT("magewell://idle"))
         {
             Pool = MakeUnique<TMediaObjectPool<FSample>>(4u);
-            Source = FMagewellSource::Start(Url == TEXT("magewell://bars") || Url == TEXT("magewell://bars-node"));
+            Source = FMagewellSource::Start(Mode, Route == TEXT("magewell://bars") || Route == TEXT("magewell://bars-node"));
             if (!Source)
             {
                 Pool.Reset();
@@ -70,13 +76,13 @@ public:
         }
         Started = FPlatformTime::Seconds();
         LastInput = Started;
-        bFallback = Url == TEXT("magewell://bars-node");
+        bFallback = Route == TEXT("magewell://bars-node");
         if (bFallback) UE_LOG(LogMagewellMedia, Log, TEXT("Colour bars on non-target machine. No camera opened."));
         Frames = 0;
         TimeTicks = 0;
         bSelected = true;
         State = EMediaState::Paused;
-        UE_LOG(LogMagewellMedia, Log, TEXT("Opened %s. %s"), *Url,
+        UE_LOG(LogMagewellMedia, Log, TEXT("Opened %s. %s. %s"), *Url, *GetInfo(),
             Source ? TEXT("Waiting for first sample.") : TEXT("Node does not match. No device opened."));
         Sink.ReceiveMediaEvent(EMediaEvent::TracksChanged);
         Sink.ReceiveMediaEvent(EMediaEvent::MediaOpened);
@@ -113,6 +119,8 @@ public:
         TSharedPtr<FSample> Sample = Pool->AcquireShared(false);
         uint64 CaptureTime = 0;
         if (!Sample) return;
+        Sample->Mode = Mode;
+        if (Sample->Pixels.Num() != Mode.bytes()) Sample->Pixels.SetNumUninitialized(Mode.bytes());
         const double Now = FPlatformTime::Seconds();
         if (Source->Read(Sample->Pixels, CaptureTime))
         {
@@ -126,10 +134,10 @@ public:
         }
         else
         {
-            if (Url != TEXT("magewell://sdi") || Now - LastInput < 1.0) return;
+            if (Route != TEXT("magewell://sdi") || Now - LastInput < 1.0) return;
             if (!Bars)
             {
-                Bars = FMagewellSource::Start(true);
+                Bars = FMagewellSource::Start(Mode, true);
                 bFallback = true;
                 UE_LOG(LogMagewellMedia, Log, TEXT("No camera samples for one second. Showing fallback colour bars while capture retries."));
             }
@@ -139,7 +147,7 @@ public:
         TimeTicks = Sample->Time.GetTicks();
         Samples.AddVideo(Sample.ToSharedRef());
         if (++Frames == 1)
-            UE_LOG(LogMagewellMedia, Log, TEXT("First 1920x1080 BGRA sample from %s."), *Url);
+            UE_LOG(LogMagewellMedia, Log, TEXT("First %dx%d BGRA sample from %s."), Mode.width, Mode.height, *Url);
     }
 
     IMediaCache& GetCache() override { return Cache; }
@@ -149,7 +157,11 @@ public:
     IMediaView& GetView() override { return View; }
     FGuid GetPlayerPluginGUID() const override { return PlayerId; }
     FString GetUrl() const override { return Url; }
-    FString GetInfo() const override { return TEXT("Magewell Direct | live 1920x1080p23.98 | BGRA8 | video only"); }
+    FString GetInfo() const override
+    {
+        return FString::Printf(TEXT("Magewell Direct | %dx%dp %d/%d fps | BGRA8 | video only"),
+            Mode.width, Mode.height, Mode.numerator, Mode.denominator);
+    }
     FString GetStats() const override
     {
         return FString::Printf(TEXT("%s | Video samples submitted: %lld"),
@@ -204,9 +216,9 @@ private:
     bool GetVideoTrackFormat(int32 Index, int32 Format, FMediaVideoTrackFormat& Out) const override
     {
         if (!IsVideo(EMediaTrackType::Video, Index) || Format != 0) return false;
-        Out.Dim = FIntPoint(MagewellVideo::Width, MagewellVideo::Height);
-        Out.FrameRate = FrameRate;
-        Out.FrameRates = TRange<float>(FrameRate);
+        Out.Dim = FIntPoint(Mode.width, Mode.height);
+        Out.FrameRate = float(Mode.fps());
+        Out.FrameRates = TRange<float>(Out.FrameRate);
         Out.TypeName = TEXT("BGRA");
         return true;
     }
@@ -230,6 +242,8 @@ private:
     TUniquePtr<FMagewellSource> Source;
     TUniquePtr<FMagewellSource> Bars;
     FString Url;
+    FString Route;
+    MagewellVideo::Mode Mode;
     double Started = 0;
     double LastInput = 0;
     std::atomic<bool> bFallback{false};
@@ -252,7 +266,9 @@ public:
     }
     bool CanPlayUrl(const FString& Url, const IMediaOptions*, TArray<FText>*, TArray<FText>*) const override
     {
-        return SupportsUrl(Url);
+        FString Route;
+        MagewellVideo::Mode Mode;
+        return ParseUrl(Url, Route, Mode);
     }
     TSharedPtr<IMediaPlayer, ESPMode::ThreadSafe> CreatePlayer(IMediaEventSink& Sink) override
     {

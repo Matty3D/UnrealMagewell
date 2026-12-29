@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 3,
-  "VersionName": "0.3.0",
+  "Version": 4,
+  "VersionName": "0.4.0",
   "FriendlyName": "Magewell Direct",
   "Description": "Magewell Media Source for Media Plate, native SDI capture, and local colour bars.",
   "Category": "Media",
